@@ -3043,10 +3043,12 @@ impl PaneRuntime {
                         pane_id,
                     )
                     .await;
-                    // Keep theme restoration running even when the program owns detection.
-                    #[allow(clippy::collapsible_if)]
-                    if pid > 0 && terminal.maybe_restore_host_terminal_theme(pane_id, pid) {
-                        if render_dirty.request_pty(pane_id) {
+                    // Keep theme + mouse cleanup running even when the program owns detection.
+                    if pid > 0 {
+                        let restored_theme =
+                            terminal.maybe_restore_host_terminal_theme(pane_id, pid);
+                        let reset_mouse = terminal.maybe_reset_pane_mouse_modes(pane_id, pid);
+                        if (restored_theme || reset_mouse) && render_dirty.request_pty(pane_id) {
                             render_notify.notify_one();
                         }
                     }

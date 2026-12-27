@@ -9,7 +9,7 @@ use ratatui::{layout::Rect, Frame};
 #[cfg(any(unix, test))]
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 use unicode_width::UnicodeWidthStr;
 
 use crate::detect::ProgramStatus;
@@ -51,6 +51,11 @@ const MODE_MOUSE_X10: u16 = 9;
 const MODE_MOUSE_PRESS_RELEASE: u16 = 1000;
 const MODE_MOUSE_BUTTON_MOTION: u16 = 1002;
 const MODE_MOUSE_ANY_MOTION: u16 = 1003;
+
+/// DECRST sequence disabling every mouse tracking + encoding mode a child may
+/// have left enabled (X10/normal/button/any-motion + UTF-8/SGR/urxvt/pixel).
+const RESET_PANE_MOUSE_MODES_SEQUENCE: &[u8] =
+    b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollMetrics {
@@ -687,6 +692,11 @@ impl PaneTerminal {
     pub fn maybe_restore_host_terminal_theme(&self, pane_id: PaneId, shell_pid: u32) -> bool {
         self.ghostty
             .maybe_restore_host_terminal_theme(pane_id, shell_pid)
+    }
+
+    pub fn maybe_reset_pane_mouse_modes(&self, pane_id: PaneId, shell_pid: u32) -> bool {
+        self.ghostty
+            .maybe_reset_pane_mouse_modes(pane_id, shell_pid)
     }
 
     pub fn terminal_title(&self) -> Option<String> {
@@ -1385,6 +1395,28 @@ impl GhosttyPaneTerminal {
             alternate_screen,
             foreground_job.as_ref(),
         )
+    }
+
+    /// Reset leftover pane mouse tracking once the pane shell is idle at its
+    /// prompt. When a nested process (e.g. ssh) dies abruptly it cannot emit
+    /// its mouse-mode teardown, leaving DEC 1003/1006 enabled; herdr would keep
+    /// forwarding pane-relative SGR motion into the now-local shell. Mirrors
+    /// `maybe_restore_host_terminal_theme`. Returns true if a reset was applied.
+    pub fn maybe_reset_pane_mouse_modes(&self, pane_id: PaneId, shell_pid: u32) -> bool {
+        {
+            let Ok(core) = self.core.lock() else {
+                return false;
+            };
+            if !core.terminal.mouse_tracking_enabled().unwrap_or(false) {
+                return false;
+            }
+        }
+
+        let shell_is_idle = crate::detect::pane_shell_is_idle(shell_pid);
+        let Ok(mut core) = self.core.lock() else {
+            return false;
+        };
+        reset_pane_mouse_modes_if_needed(&mut core, pane_id, shell_pid, shell_is_idle)
     }
 
     pub fn terminal_title(&self) -> Option<String> {
@@ -3731,6 +3763,27 @@ fn contains_kitty_graphics_sequence(bytes: &[u8]) -> bool {
     bytes.windows(3).any(|window| window == b"\x1b_G")
 }
 
+fn reset_pane_mouse_modes_if_needed(
+    core: &mut GhosttyPaneCore,
+    pane_id: PaneId,
+    shell_pid: u32,
+    shell_is_idle: bool,
+) -> bool {
+    if !core.terminal.mouse_tracking_enabled().unwrap_or(false) {
+        return false;
+    }
+    if !shell_is_idle {
+        return false;
+    }
+
+    core.terminal.write(RESET_PANE_MOUSE_MODES_SEQUENCE);
+    info!(
+        pane = pane_id.raw(),
+        shell_pid, "reset pane mouse modes after foreground returned to idle shell"
+    );
+    true
+}
+
 fn should_probe_host_terminal_theme_restore(core: &GhosttyPaneCore) -> bool {
     if core.transient_default_color_owner_pgid.is_none() || core.host_terminal_theme.is_empty() {
         return false;
@@ -5703,6 +5756,39 @@ mod tests {
         );
 
         assert_eq!(encoded.as_deref(), Some(&b"\x1b[<35;5;7M"[..]));
+    }
+
+    #[test]
+    fn reset_pane_mouse_modes_clears_leftover_tracking_only_when_shell_idle() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
+        terminal.write(b"\x1b[?1003h\x1b[?1006h\x1b[?1016h");
+        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+        let pane_id = PaneId::from_raw(1);
+        let shell_pid = 7;
+
+        assert!(pane.mouse_reporting_enabled());
+
+        // Not idle (e.g. ssh still foreground): no reset.
+        {
+            let mut core = pane.core.lock().unwrap();
+            assert!(!reset_pane_mouse_modes_if_needed(
+                &mut core, pane_id, shell_pid, false
+            ));
+        }
+        assert!(pane.mouse_reporting_enabled());
+
+        // Shell idle at prompt with leftover tracking: reset, and idempotent.
+        {
+            let mut core = pane.core.lock().unwrap();
+            assert!(reset_pane_mouse_modes_if_needed(
+                &mut core, pane_id, shell_pid, true
+            ));
+            assert!(!reset_pane_mouse_modes_if_needed(
+                &mut core, pane_id, shell_pid, true
+            ));
+        }
+        assert!(!pane.mouse_reporting_enabled());
     }
 
     #[test]
