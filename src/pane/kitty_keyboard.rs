@@ -1,3 +1,10 @@
+#[derive(Debug, Clone, Default)]
+struct SavedKittyKeyboardState {
+    stack: Vec<u16>,
+    flags: u16,
+    modify_other_keys_level: u8,
+}
+
 /// Handoff-only record of the keyboard modes a pane's app requested, so an
 /// update handoff can replay the full Kitty keyboard stack into the new server.
 /// It is never consulted for live input: libghostty owns keyboard state and
@@ -8,6 +15,8 @@ pub(crate) struct KittyKeyboardTracker {
     stack: Vec<u16>,
     flags: u16,
     modify_other_keys_level: u8,
+    on_alt_screen: bool,
+    primary_saved: SavedKittyKeyboardState,
 }
 
 impl KittyKeyboardTracker {
@@ -39,6 +48,8 @@ impl KittyKeyboardTracker {
                 self.stack.clear();
                 self.flags = 0;
                 self.modify_other_keys_level = 0;
+                self.on_alt_screen = false;
+                self.primary_saved = SavedKittyKeyboardState::default();
             }
             if bytes[index + 1] != b'[' {
                 index += 1;
@@ -64,6 +75,12 @@ impl KittyKeyboardTracker {
                     }) =>
                 {
                     self.modify_other_keys_level = 0;
+                }
+                b'h' if has_alt_screen_private_mode(&bytes[index + 2..end]) => {
+                    self.enter_alt_screen();
+                }
+                b'l' if has_alt_screen_private_mode(&bytes[index + 2..end]) => {
+                    self.leave_alt_screen();
                 }
                 _ => {}
             }
@@ -102,6 +119,29 @@ impl KittyKeyboardTracker {
         if bytes.len() <= 64 {
             self.pending.extend_from_slice(bytes);
         }
+    }
+
+    fn enter_alt_screen(&mut self) {
+        if self.on_alt_screen {
+            return;
+        }
+        self.primary_saved = SavedKittyKeyboardState {
+            stack: std::mem::take(&mut self.stack),
+            flags: std::mem::replace(&mut self.flags, 0),
+            modify_other_keys_level: std::mem::replace(&mut self.modify_other_keys_level, 0),
+        };
+        self.on_alt_screen = true;
+    }
+
+    fn leave_alt_screen(&mut self) {
+        if !self.on_alt_screen {
+            return;
+        }
+        let saved = std::mem::take(&mut self.primary_saved);
+        self.stack = saved.stack;
+        self.flags = saved.flags;
+        self.modify_other_keys_level = saved.modify_other_keys_level;
+        self.on_alt_screen = false;
     }
 
     fn observe_csi_u(&mut self, params: &[u8]) {
@@ -148,6 +188,20 @@ impl KittyKeyboardTracker {
         }
         (!ansi.is_empty()).then_some(ansi)
     }
+}
+
+fn has_alt_screen_private_mode(params: &[u8]) -> bool {
+    let Some(params) = params.strip_prefix(b"?") else {
+        return false;
+    };
+    params.split(|byte| *byte == b';').any(|param| {
+        matches!(
+            std::str::from_utf8(param)
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok()),
+            Some(47 | 1047 | 1049)
+        )
+    })
 }
 
 fn parse_kitty_keyboard_flags(bytes: &[u8]) -> u16 {
@@ -232,5 +286,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alt_screen_kitty_push_is_discarded_when_leaving_alt_screen() {
+        for (enter, leave) in [
+            (b"\x1b[?1049h".as_slice(), b"\x1b[?1049l".as_slice()),
+            (b"\x1b[?1047h".as_slice(), b"\x1b[?1047l".as_slice()),
+            (b"\x1b[?47h".as_slice(), b"\x1b[?47l".as_slice()),
+            (
+                b"\x1b[?1003;1006;1049h".as_slice(),
+                b"\x1b[?1003;1006;1049l".as_slice(),
+            ),
+        ] {
+            let mut tracker = KittyKeyboardTracker::default();
+            tracker.observe(enter);
+            tracker.observe(b"\x1b[>1u");
+            assert_eq!(tracker.flags, 1);
+            assert_eq!(tracker.stack, vec![0]);
+            #[cfg(unix)]
+            assert_eq!(tracker.replay_ansi().as_deref(), Some("\x1b[>1u"));
+
+            tracker.observe(leave);
+            assert_eq!(tracker.flags, 0);
+            assert!(tracker.stack.is_empty());
+            assert_eq!(tracker.modify_other_keys_level(), 0);
+            #[cfg(unix)]
+            assert_eq!(tracker.replay_ansi(), None);
+        }
+
+        // ANSI SM/RM without leading `?` is not DEC private alt-screen mode 47.
+        let mut tracker = KittyKeyboardTracker::default();
+        tracker.observe(b"\x1b[>1u\x1b[47h\x1b[>5u\x1b[47l");
+        assert_eq!(tracker.flags, 5);
+        assert_eq!(tracker.stack, vec![0, 1]);
+    }
+
+    #[test]
+    fn alt_screen_preserves_primary_kitty_state_and_discards_alt_changes() {
+        let mut tracker = KittyKeyboardTracker::default();
+        tracker.observe(b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[?1049l");
+
+        assert_eq!(tracker.flags, 1);
+        assert_eq!(tracker.stack, vec![0]);
+        #[cfg(unix)]
+        assert_eq!(tracker.replay_ansi().as_deref(), Some("\x1b[>1u"));
+    }
+
+    #[test]
+    fn alt_screen_guards_duplicate_unbalanced_switches_and_ris() {
+        // Duplicate enter while already on alt screen must not overwrite saved primary state;
+        // duplicate leave once back on primary must not clobber restored primary state.
+        let mut tracker = KittyKeyboardTracker::default();
+        tracker.observe(b"\x1b[>1u\x1b[>4;2m");
+        tracker.observe(b"\x1b[?10");
+        tracker.observe(b"49h\x1b[>5u\x1b[?1049h\x1b[>9u\x1b[?1049l\x1b[?1049l");
+
+        assert_eq!(tracker.flags, 1);
+        assert_eq!(tracker.stack, vec![0]);
+        assert_eq!(tracker.modify_other_keys_level(), 2);
+        #[cfg(unix)]
+        assert_eq!(tracker.replay_ansi().as_deref(), Some("\x1b[>1u\x1b[>4;2m"));
+
+        // Unbalanced leave while already on primary leaves primary state untouched.
+        let mut unbalanced = KittyKeyboardTracker::default();
+        unbalanced.observe(b"\x1b[>3u\x1b[?1049l");
+        assert_eq!(unbalanced.flags, 3);
+        assert_eq!(unbalanced.stack, vec![0]);
+
+        // RIS while on alt screen clears both screens so a trailing leave stays empty.
+        let mut ris_tracker = KittyKeyboardTracker::default();
+        ris_tracker.observe(b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1bc\x1b[?1049l");
+        assert_eq!(ris_tracker.flags, 0);
+        assert!(ris_tracker.stack.is_empty());
+        assert_eq!(ris_tracker.modify_other_keys_level(), 0);
+        #[cfg(unix)]
+        assert_eq!(ris_tracker.replay_ansi(), None);
     }
 }
