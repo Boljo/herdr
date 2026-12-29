@@ -1724,6 +1724,7 @@ impl GhosttyPaneTerminal {
         };
 
         if input_state.alternate_screen {
+            core.kitty_keyboard.observe(b"\x1b[?1049h");
             core.terminal.write(b"\x1b[?1049h");
         }
         let _ = core.terminal.mode_set(
@@ -5547,6 +5548,87 @@ mod tests {
             restored.keyboard_protocol(),
             Some(crate::input::KeyboardProtocol::Kitty { flags: 1 })
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn alt_screen_kitty_keyboard_flags_do_not_leak_across_handoff() {
+        const ALT_TUI_SESSION: &[u8] =
+            b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[>1uALT_TUI\x1b[?1049l$ ";
+
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, ALT_TUI_SESSION, &tx);
+        assert!(!pane.alternate_screen_active());
+        assert_eq!(
+            pane.keyboard_protocol(),
+            Some(crate::input::KeyboardProtocol::Legacy)
+        );
+        assert_eq!(pane.kitty_keyboard_state_ansi(), None);
+        assert!(pane.mouse_reporting_enabled());
+
+        let (actor_sock, _peer_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+        let actor = crate::pty::actor::PtyIoActor::spawn(crate::pty::actor::PtyIoActorConfig {
+            pane_id: 1,
+            master_fd: actor_sock.into(),
+            initially_quiesced: false,
+            on_read: Box::new(|_| crate::pty::actor::PtyReadResult::empty()),
+            on_reader_exit: None,
+        })
+        .unwrap();
+        let runtime = crate::terminal::TerminalRuntime::test_with_actor(actor);
+        runtime.test_process_pty_bytes(ALT_TUI_SESSION);
+
+        assert!(!runtime.alternate_screen_active());
+        assert_eq!(
+            runtime.keyboard_protocol(),
+            crate::input::KeyboardProtocol::Legacy
+        );
+        assert!(runtime.mouse_reporting_enabled());
+
+        runtime
+            .pause_handoff_reader(std::time::Duration::from_secs(1))
+            .unwrap();
+        let mut state = runtime.handoff_runtime_state(1);
+        assert_eq!(
+            state.input_state.map(|input| input.alternate_screen),
+            Some(false)
+        );
+        assert_eq!(state.keyboard_protocol_flags, 0);
+        assert_eq!(state.keyboard_protocol_ansi, None);
+        state.initial_history_ansi = runtime.handoff_history_ansi();
+
+        let import = crate::handoff_runtime::ImportedHandoffRuntime {
+            master_fd: runtime.duplicate_handoff_fd().unwrap(),
+            state,
+        };
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let restored = crate::terminal::TerminalRuntime::from_handoff_fd(
+            import,
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events_tx,
+            std::sync::Arc::new(Notify::new()),
+            std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
+        )
+        .unwrap();
+
+        assert!(!restored.alternate_screen_active());
+        assert_eq!(
+            restored.keyboard_protocol(),
+            crate::input::KeyboardProtocol::Legacy
+        );
+        assert!(restored.mouse_reporting_enabled());
+        let ctrl_c = crate::input::TerminalKey::new(
+            crossterm::event::KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert_eq!(restored.encode_terminal_key(ctrl_c), b"\x03");
+
+        restored.shutdown();
+        runtime.shutdown();
     }
 
     #[cfg(windows)]
